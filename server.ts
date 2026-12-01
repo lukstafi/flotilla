@@ -7,6 +7,10 @@
 //   GET /api/fleet/<machine>  one machine (e.g. /api/fleet/rog)
 //   GET /healthz              liveness probe
 //   POST /api/session/close   terminate one idle Claude session (see closeSession)
+//   POST /api/sleep           suspend a machine after a cancellable delay
+//   POST /api/power-off       shut a machine down after the same delay
+//   POST /api/sleep-cancel    cancel either while it counts down
+//   POST /api/wake            Wake-on-LAN: from sleep, or power on from off
 //   POST /api/power-log       append one dashboard power click (see appendPowerLog)
 //
 // With a Ludics anchor's state on this host, the snapshot also carries issue-wave
@@ -16,7 +20,7 @@
 // Run: bun server.ts   (config: ./flotilla.config.json, or $FLOTILLA_CONFIG)
 
 import { dirname, join } from "path";
-import { selectSleepRoute, sleepCommand, runCommand, SleepController } from "./power";
+import { selectSleepRoute, sleepCommand, runCommand, SleepController, actionName, type PowerAction } from "./power";
 import { WaveReader, machineWaveView, unplacedTasks, type WavesConfig } from "./waves";
 import { SweepReader, machineSweepView, type SweepConfig } from "./sweep";
 import { runBounded, killLiveGroups } from "./run";
@@ -36,6 +40,9 @@ interface MachineConfig {
   name: string;
   endpoints: EndpointConfig[];
   wol?: { macs: string[]; broadcast: string };
+  // Which power buttons the machine gets. sleep defaults on; off (a full
+  // shutdown) defaults on only with `wol`, the one way back from it remotely.
+  power?: { sleep?: boolean; off?: boolean };
 }
 interface WatchConfig {
   counts?: string[];   // processes worth tallying — one pgrep each, cheap
@@ -308,7 +315,7 @@ function appendPowerLog(body: any, from: string | undefined): string | null {
   const str = (v: unknown, max: number) => typeof v === "string" && v.length > 0 && v.length <= max;
   if (!body || typeof body !== "object") return "body must be a JSON object";
   if (!str(body.id, 64) || !str(body.machine, 64) || !str(body.at, 40)) return "id, machine and at are required";
-  if (!["sleep", "cancel", "wake"].includes(body.action)) return `bad action: ${body.action}`;
+  if (!["sleep", "off", "cancel", "wake"].includes(body.action)) return `bad action: ${body.action}`;
   if (!["click", "done"].includes(body.phase)) return `bad phase: ${body.phase}`;
   if (body.outcome !== undefined && !str(body.outcome, 400)) return "outcome must be a short string";
   const { id, at, phase, action, machine, outcome } = body;
@@ -317,30 +324,63 @@ function appendPowerLog(body: any, from: string | undefined): string | null {
     ...(outcome === undefined ? {} : { outcome }) }) + "\n");
   return null;
 }
+// Which power buttons a machine gets (MachineConfig.power). Power off is not
+// offered on a Mac (sleepCommand refuses it), so a machine last seen running
+// macOS does not show the button at all.
+function powerCaps(m: MachineConfig): { sleep: boolean; off: boolean } {
+  const mac = m.endpoints.some((e) => (state.get(epKey(m.name, e.id))?.data as any)?.os === "darwin");
+  return { sleep: m.power?.sleep ?? true, off: (m.power?.off ?? !!m.wol) && !mac };
+}
+
+// What else is using the box, as the hub already reads it: wake-lab's lane and
+// hold locks (sweep.ts) and the fleet's measurement reservations (waves.ts).
+// Suspending or shutting down under either is what wake-lab.sh itself refuses
+// without --force; the dashboard has no --force, so the refusal names who.
+function powerBlockers(m: MachineConfig): string[] {
+  const locks = machineSweepView(sweepReader?.snapshot ?? null, m.name)?.locks ?? [];
+  const measuring = (machineWaveView(waveReader?.snapshot ?? null, config.machines, m.name)?.executions ?? [])
+    .filter((x) => x.kind === "measurement");
+  return [
+    ...locks.map((l) => `wake-lab ${l.kind} lock held${l.holder ? ` by ${l.holder}` : ""}`),
+    ...measuring.map((x) => `measurement reservation ${x.request_id}${x.issue ? ` (${x.issue})` : ""}`),
+  ];
+}
+
 const sleepController = new SleepController(
-  (m) => selectSleepRoute(m, ep => state.get(epKey(m.name, ep.id)) as any,
-    Date.now(), Math.max(60_000, config.poll_interval_s * 3000)),
-  route => runCommand(sleepCommand(route)), SLEEP_DELAY_S * 1000,
+  (m, action) => {
+    const blockers = powerBlockers(m as MachineConfig);
+    if (blockers.length) throw new Error(`Refusing to ${actionName(action)} ${m.name}: ${blockers.join("; ")}`);
+    return selectSleepRoute(m, ep => state.get(epKey(m.name, ep.id)) as any,
+      Date.now(), Math.max(60_000, config.poll_interval_s * 3000));
+  },
+  (route, action) => runCommand(sleepCommand(route, action)), SLEEP_DELAY_S * 1000,
 );
 
-const sleepPreparations = new Map<string, { cancelled: boolean; result: Promise<{ sleep_at: string }> }>();
-function prepareSleep(m: MachineConfig): Promise<{ sleep_at: string }> {
+type Scheduled = { sleep_at: string; action: PowerAction };
+const sleepPreparations = new Map<string, { cancelled: boolean; action: PowerAction; result: Promise<Scheduled> }>();
+function prepareSleep(m: MachineConfig, action: PowerAction = "sleep"): Promise<Scheduled> {
+  const caps = powerCaps(m);
+  if (!caps[action])
+    return Promise.reject(new Error(action === "sleep"
+      ? `Sleep is turned off for ${m.name} in the config (power.sleep)`
+      : `Power off is not offered for ${m.name}: it needs Wake-on-LAN to come back (wol), is turned off in the config (power.off), or the machine runs macOS`));
   // A duplicate must not wait past its existing countdown and schedule again.
   if (sleepController.pendingSnapshot()[m.name] || sleepController.status.get(m.name)?.state === "executing")
-    return Promise.resolve(sleepController.schedule(m));
+    return Promise.resolve().then(() => sleepController.schedule(m, action));
   const existing = sleepPreparations.get(m.name);
-  if (existing) return existing.result;
-  const preparation = { cancelled: false, result: null! as Promise<{ sleep_at: string }> };
+  if (existing) return existing.action === action ? existing.result
+    : Promise.reject(new Error(`A ${actionName(existing.action)} is already being prepared; cancel it first.`));
+  const preparation = { cancelled: false, action, result: null! as Promise<Scheduled> };
   sleepPreparations.set(m.name, preparation);
-  sleepController.status.set(m.name, { state: "preparing", at: new Date().toISOString() });
+  sleepController.status.set(m.name, { state: "preparing", at: new Date().toISOString(), action });
   preparation.result = (async () => {
     await (noteClientActivity() ?? polling);
-    if (preparation.cancelled) throw new Error("Sleep cancelled during refresh");
+    if (preparation.cancelled) throw new Error(`${action === "off" ? "Power off" : "Sleep"} cancelled during refresh`);
     lastClientRequest = Date.now();
-    return sleepController.schedule(m);
+    return sleepController.schedule(m, action);
   })().catch(error => {
     if (!preparation.cancelled)
-      sleepController.status.set(m.name, { state: "failed", at: new Date().toISOString(),
+      sleepController.status.set(m.name, { state: "failed", at: new Date().toISOString(), action,
         error: String(error instanceof Error ? error.message : error).slice(0, 400) });
     throw error;
   }).finally(() => {
@@ -445,6 +485,7 @@ function machineSnapshot(m: MachineConfig) {
     name: m.name,
     sleep_status: sleepController.status.get(m.name) ?? null,
     wol: !!m.wol,
+    power: powerCaps(m),
     wave: machineWaveView(waveReader?.snapshot ?? null, config.machines, m.name),
     sweep: machineSweepView(sweepReader?.snapshot ?? null, m.name),
     endpoints: Object.fromEntries(
@@ -495,12 +536,12 @@ const server = Bun.serve({
       return new Response(indexHtml, { headers: { "content-type": "text/html; charset=utf-8" } });
     }
     if (path === "/healthz") return Response.json({ ok: true });
-    if (path === "/api/sleep" && req.method === "POST") {
+    if ((path === "/api/sleep" || path === "/api/power-off") && req.method === "POST") {
       const body = await req.json().catch(() => ({}));
       const m = config.machines.find((x) => x.name === body.machine);
       if (!m) return Response.json({ error: `unknown machine: ${body.machine}` }, { status: 404 });
       try {
-        return Response.json({ machine: m.name, ...await prepareSleep(m) });
+        return Response.json({ machine: m.name, ...await prepareSleep(m, path === "/api/sleep" ? "sleep" : "off") });
       } catch (error) {
         return Response.json({ error: String(error instanceof Error ? error.message : error) }, { status: 409 });
       }
@@ -511,7 +552,7 @@ const server = Bun.serve({
       if (preparation) {
         preparation.cancelled = true;
         sleepPreparations.delete(body.machine);
-        sleepController.status.set(body.machine, { state: "cancelled", at: new Date().toISOString() });
+        sleepController.status.set(body.machine, { state: "cancelled", at: new Date().toISOString(), action: preparation.action });
       }
       const cancelled = sleepController.cancel(body.machine);
       return Response.json({ machine: body.machine, cancelled: !!preparation || cancelled });

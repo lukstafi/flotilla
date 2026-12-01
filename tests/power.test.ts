@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { selectSleepRoute, sleepCommand, SleepController, runCommand, SLEEP_ACK, MAC_GUARD_ERE, type Endpoint, type Observation } from "../power";
+import { selectSleepRoute, sleepCommand, SleepController, runCommand, SLEEP_ACK, MAC_GUARD_ERE, type Endpoint, type Observation, type PowerAction } from "../power";
 const now = 100_000;
 const linux: Endpoint = { id: "linux", kind: "unix", host: "test-linux" };
 const wsl: Endpoint = { id: "wsl", kind: "unix", host: "test-wsl" };
@@ -45,6 +45,28 @@ describe("physical OS routing", () => {
     expect(command.stdin).toContain("--no-ask-password");
     expect(command.stdin).not.toContain("sudo");
     expect(command.argv).toContain("BatchMode=yes");
+  });
+});
+
+describe("power off", () => {
+  test("Windows shuts down fully and forcibly, after the acknowledgement", () => {
+    const script = sleepCommand({ endpoint: windows, platform: "windows" }, "off").stdin!;
+    expect(script.indexOf(SLEEP_ACK)).toBeLessThan(script.indexOf("shutdown.exe /s /f /t 0"));
+    expect(script).not.toContain("/hybrid");
+    expect(script).not.toContain("SetSuspendState");
+  });
+  test("Linux powers off through logind, rechecks WSL, and keeps inhibitors", () => {
+    const script = sleepCommand({ endpoint: linux, platform: "linux" }, "off").stdin!;
+    expect(script).toContain("exec systemctl --no-ask-password --check-inhibitors=yes poweroff");
+    expect(script).toContain("Refusing to power off WSL");
+    expect(script).not.toContain("suspend");
+    expect(script).not.toContain("sudo");
+  });
+  test("macOS refuses power off rather than reaching for root", () => {
+    expect(() => sleepCommand({ endpoint: { ...linux, local: true }, platform: "darwin" }, "off")).toThrow(/macOS/);
+  });
+  test("sleep stays the default action", () => {
+    expect(sleepCommand({ endpoint: linux, platform: "linux" }).stdin).toContain("suspend");
   });
 });
 
@@ -152,6 +174,30 @@ describe("delayed sleep lifecycle", () => {
       const f = fixture({ code: 255, stdout: "", stderr });
       f.controller.schedule(machine); await f.controller.fire(machine);
       expect(f.controller.status.get(machine.name)?.state).toBe("failed");
+    }
+  });
+  test("the action reaches route choice and execution, and is kept in every status", async () => {
+    const seen: string[] = [];
+    const controller = new SleepController(
+      (_m, action) => { seen.push("choose " + action); return { endpoint: windows, platform: "windows" }; },
+      async (_r, action) => { seen.push("execute " + action); return { code: 0, stdout: "", stderr: "" }; },
+      15_000, () => now, () => 1, () => {},
+    );
+    expect(controller.schedule(machine, "off").action).toBe("off");
+    expect(controller.status.get(machine.name)).toMatchObject({ state: "pending", action: "off" });
+    await controller.fire(machine);
+    expect(seen).toEqual(["choose off", "choose off", "execute off"]);
+    expect(controller.status.get(machine.name)).toMatchObject({ state: "requested", action: "off" });
+  });
+  test("the other button cannot turn a pending sleep into a power off, or back", () => {
+    for (const [first, second] of [["sleep", "off"], ["off", "sleep"]] as [PowerAction, PowerAction][]) {
+      const f = fixture();
+      const a = f.controller.schedule(machine, first);
+      expect(() => f.controller.schedule(machine, second)).toThrow(/already pending/);
+      expect(f.controller.schedule(machine, first)).toEqual(a);
+      expect(f.timers()).toBe(1);
+      expect(f.controller.cancel(machine.name)).toBe(true);
+      expect(f.controller.status.get(machine.name)).toMatchObject({ state: "cancelled", action: first });
     }
   });
   test("SSH loss is unconfirmed rather than a fabricated success/failure", async () => {
