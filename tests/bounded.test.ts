@@ -75,8 +75,10 @@ esac
     expect((await close.json()).error).toContain("timed out");
     expect(Date.now() - started).toBeLessThan(2000);
     expect(await leftover(closeSleep)).toBe("");
-    // Stop the server while a stalled poll is in flight, not in the gap between rounds.
-    await until(async () => running(pollSleep) !== "");
+    // Stop the server just after a stalled poll starts: not in the gap between
+    // rounds, and not near its deadline, which would kill the group anyway.
+    const earlier = running(pollSleep);
+    await until(async () => { const now = running(pollSleep); return now !== "" && now !== earlier; });
   } finally {
     proc.kill(); await proc.exited; await stderr;
     rmSync(dir, { recursive: true, force: true });
