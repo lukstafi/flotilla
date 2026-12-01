@@ -43,6 +43,13 @@ test("a power click is logged before its request and again with the outcome", as
   expect(lines[1]).toContain("sleep rog  ok sleep_at");
 });
 
+test("an expired power-off confirmation sends nothing when clicked", async () => {
+  const { api, sent } = dashboard();
+  await api.postSleep("off", "rog");
+  expect(sent).toEqual([]);
+  expect(api.readPowerLog()).toEqual([]);
+});
+
 test("a click whose request never answers still shows in the log", () => {
   const { api } = dashboard();
   const at = "2026-10-07T09:10:00.000Z";
@@ -75,13 +82,14 @@ test("the hub appends valid power-log entries and refuses malformed ones", async
     const click = { id: "k1", at: "2026-10-07T09:10:29.000Z", phase: "click", action: "sleep", machine: "rog" };
     expect((await post(click)).status).toBe(200);
     expect((await post({ ...click, phase: "done", outcome: "ok" })).status).toBe(200);
+    expect((await post({ ...click, id: "k2", action: "off" })).status).toBe(200);
     expect((await post({ ...click, action: "reboot" })).status).toBe(400);
     expect((await post({ ...click, id: undefined })).status).toBe(400);
     expect((await post("not an object")).status).toBe(400);
     expect(existsSync(logPath)).toBe(true);
     const lines = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     expect(lines.map((l) => [l.phase, l.action, l.machine, l.outcome])).toEqual([
-      ["click", "sleep", "rog", undefined], ["done", "sleep", "rog", "ok"]]);
+      ["click", "sleep", "rog", undefined], ["done", "sleep", "rog", "ok"], ["click", "off", "rog", undefined]]);
     expect(lines[0].from).toBeTruthy();
     expect(lines[0].received_at).toBeTruthy();
   } finally {

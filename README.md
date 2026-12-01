@@ -58,8 +58,8 @@ better at it than this will ever be.
   still running, new failures and fixes against the previous run, and the lab
   locks held on each box. See [Cross-machine sweep](#cross-machine-sweep).
 - **Reachability** — a machine whose endpoints all time out renders as
-  "unreachable — asleep?" rather than as an error, and its sleep button becomes
-  a wake button.
+  "unreachable — asleep?" rather than as an error, and its sleep and power-off
+  buttons become a wake (or power-on) button.
 
 ## Quick start
 
@@ -109,6 +109,8 @@ checkout now holds; its log is wherever the plist's `StandardOutPath` points.
 | `waves` | issue-wave status from a Ludics anchor; `false` turns it off (see [Issue waves](#issue-waves)) |
 | `sweep` | cross-machine sweep activity; `false` turns it off (see [Cross-machine sweep](#cross-machine-sweep)) |
 | `machines[]` | one entry per physical machine, each with one or more endpoints |
+| `machines[].wol` | MACs and LAN broadcast for Wake-on-LAN (see [Sleep, power off and wake](#sleep-power-off-and-wake)) |
+| `machines[].power` | which power buttons it gets: `sleep` (default on) and `off` (default on; never without `wol`) |
 
 The machine carrying a `local` endpoint is the one running the server. Defaults
 name what the author runs (`dune`, `claude`, `codex`, `agy`); a config listing `cargo`
@@ -164,10 +166,11 @@ closable, and only on unix endpoints. Without the desktop store — any hub not
 running Claude Desktop — nothing is closable, which is a safe default rather than
 a fallback guess.
 
-## Sleep and wake
+## Sleep, power off and wake
 
 Each machine has a **sleep** button (`flotilla sleep <machine>`, or
-`POST /api/sleep`). The suspend fires after `sleep_delay_s` — a window to power
+`POST /api/sleep`), and a machine with `wol` also a **power off** button
+(`flotilla off <machine>`, or `POST /api/power-off`). The suspend fires after `sleep_delay_s` — a window to power
 off input devices that would otherwise interrupt going to sleep — and is
 cancellable until it fires. A recent successful collector observation selects the
 currently running native OS: Linux uses `systemctl suspend`, macOS uses
@@ -198,9 +201,38 @@ magic-packet wake in its NetworkManager profile and applies it immediately with
 `ethtool`; it does not bounce the connection or reboot. Firmware must also support
 and enable network wake. Wi-Fi-only machines can use manual wake.
 
+**Power off** is a full shutdown — `shutdown /s /f` on Windows, never hybrid, and
+`systemctl poweroff` on Linux, inhibitors respected — and comes back by the same
+Wake-on-LAN packet, which powers a machine on as well as waking it, where its
+firmware arms the NIC in the off state (S5). It is offered only on machines with
+`wol`, since nothing else brings them back remotely, and never on a Mac: it
+needs root there, and a Mac does not power on from a magic packet. It takes two
+taps (`power off`, then `power off?`), runs through the same cancellable delay
+as sleep, and the setup helper above grants it alongside suspend. A box that
+cannot come back from sleep — a Modern Standby PC whose Wake-on-LAN covers
+power-off alone — sets `"power": { "sleep": false }` and gets power off and on
+only:
+
+```json
+{ "name": "elite", "endpoints": [ … ],
+  "wol": { "macs": ["5c:60:ba:00:00:00"], "broadcast": "192.168.1.255" },
+  "power": { "sleep": false } }
+```
+
+Both are refused while something else holds the box, as the hub reads it: a
+[Ludics] wake-lab lane or hold lock (see [Cross-machine sweep](#cross-machine-sweep)),
+or a measurement reservation in the fleet's execution registry (see
+[Issue waves](#issue-waves)). They are read when the request comes in and again
+right before the command goes out, and a source that is on but could not be read
+(`lsof` failing, the registry verb failing) refuses as well, since holders
+unknown is not no holders. The locks are read, never taken, so a holder arriving
+in the instant between that last read and the command is not seen. The refusal
+names the holder; there is no override from the dashboard — `wake-lab.sh
+--force` is where that decision belongs.
+
 The API's `sleep_status` map retains `preparing`, `pending`, `executing`, `requested`,
-`failed`, `unconfirmed`, or `cancelled` per machine until the next request or
-server restart. `requested` means the command succeeded, not proof that the
+`failed`, `unconfirmed`, or `cancelled` per machine, with the `action` (`sleep`
+or `off`) it was for, until the next request or server restart. `requested` means the command succeeded, not proof that the
 machine stayed asleep. A disconnect after the remote script acknowledges startup, or an execution
 timeout, is unconfirmed; SSH failures without that acknowledgement and explicit
 command errors remain visible in the dashboard and fleet CLI. Unreachability alone
@@ -219,10 +251,11 @@ can be answered on the hub across browsers:
 tail ~/.local/state/flotilla/power-clicks.jsonl
 ```
 
-An unreachable machine's button becomes **wake**: `POST /api/wake` sends
+An unreachable machine's button becomes **wake** — **power on** when it was
+powered off or cannot sleep, the same request either way: `POST /api/wake` sends
 Wake-on-LAN magic packets to the MACs in its `wol` config over the LAN
 broadcast. Waking the hub itself cannot go through the server — it is down with
-its host — so `flotilla wake <machine>` relays the packet send through the first
+its host — so `flotilla wake <machine>` (or `flotilla on`) relays the packet send through the first
 awake machine over SSH whenever the server is unreachable.
 
 Magic packets reliably wake Macs over **Ethernet only**, even with "Wake for
@@ -344,6 +377,7 @@ name → count) and `sessions` (a map of name → array of
 carries `avg.{m1,m5,m15}` moving averages of `cpu_pct` and `gpu_util_pct`, with
 the contributing sample count. History is in memory and resets on restart.
 
+Each machine carries `power` (`sleep`/`off`): the power buttons it offers.
 Both routes carry the view settings at the top level: `watch` (the `counts` and
 `sessions` names to tally, as configured) and `session_idle_s` (the quiet time
 after which a Claude session is `closable`). `/api/fleet/<machine>` is that
@@ -374,14 +408,14 @@ while a fresh round starts, or pass `?fresh=1` to wait for that round. The
 
 No history beyond the in-memory averages, no alerting, no disks, no network, no
 temperatures, no authentication. The hub holds passwordless SSH to every machine
-it watches and exposes unauthenticated `POST /api/sleep` and
+it watches and exposes unauthenticated `POST /api/sleep`, `/api/power-off` and
 `/api/session/close` on its port. Bind it to a trusted network — a tailnet, a
 home LAN — and not to the open internet.
 
 ## Layout
 
 - `server.ts` — the hub: SSH poller, cache, HTML and JSON routes.
-- `power.ts` — native OS routing and cancellable sleep execution.
+- `power.ts` — native OS routing and cancellable sleep and power-off execution.
 - `waves.ts` — read-only issue-wave status from a Ludics anchor.
 - `sweep.ts` — read-only cross-machine sweep activity.
 - `scripts/setup-linux-power.sh` — optional Linux suspend/Wake-on-LAN setup.

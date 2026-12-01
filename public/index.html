@@ -83,7 +83,7 @@
     border: 1px solid var(--edge); border-radius: 6px; padding: 3px 10px; cursor: pointer;
   }
   .actions button:hover { color: var(--warm); border-color: var(--warm); }
-  .actions button.cancel { color: var(--hot); border-color: color-mix(in srgb, var(--hot) 50%, transparent); }
+  .actions button.cancel, .actions button.armed { color: var(--hot); border-color: color-mix(in srgb, var(--hot) 50%, transparent); }
   .countdown { font: 12px var(--mono); color: var(--warm); }
   .gpuname { font-size: 11.5px; color: var(--dim); margin-top: -6px; margin-bottom: 6px; }
   /* Issue-wave status (Ludics): a fleet-wide strip, a section per card, a tag per session. */
@@ -212,10 +212,23 @@ async function loggedPowerAction(action, path, machine) {
     throw error;
   }
 }
+const POWER_PATHS = { sleep: "/api/sleep", off: "/api/power-off", cancel: "/api/sleep-cancel" };
 async function postSleep(action, machine) {
-  try { await loggedPowerAction(action, action === "sleep" ? "/api/sleep" : "/api/sleep-cancel", machine); }
-  catch (error) { flash("sleep request failed: " + error.message); }
+  // The confirmation is checked when it is clicked, not only when it is drawn:
+  // a refresh that never came leaves an expired "power off?" on the page.
+  if (action === "off" && !((offArmed[machine] ?? 0) > Date.now())) { delete offArmed[machine]; refresh(); return; }
+  delete offArmed[machine];
+  try { await loggedPowerAction(action, POWER_PATHS[action], machine); }
+  catch (error) { flash(`${action === "off" ? "power off" : action} request failed: ` + error.message); }
   refresh();
+}
+// Power off is two-tap, like closing a session: getting the box back costs a
+// boot, not a keypress. The armed state lives outside the DOM so a refresh keeps it.
+const offArmed = {};
+function armOff(machine) {
+  offArmed[machine] = Date.now() + 5000;
+  refresh();
+  setTimeout(refresh, 5200);
 }
 async function postWake(machine) {
   try {
@@ -232,7 +245,8 @@ const unreachable = (err) =>
 function tickCountdowns() {
   for (const el of document.querySelectorAll(".countdown[data-at]")) {
     const left = Math.ceil((Date.parse(el.dataset.at) - Date.now()) / 1000);
-    el.textContent = left > 0 ? `sleeping in ${left}s` : "going to sleep…";
+    const off = el.dataset.action === "off";
+    el.textContent = left > 0 ? `${off ? "powering off" : "sleeping"} in ${left}s` : off ? "powering off…" : "going to sleep…";
   }
 }
 setInterval(tickCountdowns, 1000);
@@ -479,25 +493,37 @@ function renderMachine(m) {
 
   const pendingAt = sleepPending[m.name];
   const power = sleepStatus[m.name];
+  const off = power?.action === "off";
+  const caps = m.power ?? { sleep: true, off: false };
   if (power?.state === "failed" || power?.state === "unconfirmed")
-    html += `<div class="err">${power.state === "failed" ? "Sleep failed" : "Sleep unconfirmed"}: ${esc(power.error)} (${esc(new Date(power.at).toLocaleTimeString())})</div>`;
+    html += `<div class="err">${off ? "Power off" : "Sleep"} ${power.state === "failed" ? "failed" : "unconfirmed"}: ${esc(power.error)} (${esc(new Date(power.at).toLocaleTimeString())})</div>`;
 
+  const name = esc(m.name);
   if (sleepPreparing.includes(m.name)) {
-    html += `<div class="actions"><span class="countdown">checking sleep route…</span>
-      <button class="cancel" onclick="postSleep('cancel','${esc(m.name)}')">cancel</button></div>`;
+    html += `<div class="actions"><span class="countdown">checking ${off ? "power-off" : "sleep"} route…</span>
+      <button class="cancel" onclick="postSleep('cancel','${name}')">cancel</button></div>`;
   } else if (power?.state === "executing") {
-    html += `<div class="actions"><span class="countdown">requesting sleep…</span></div>`;
+    html += `<div class="actions"><span class="countdown">requesting ${off ? "power off" : "sleep"}…</span></div>`;
   } else if (pendingAt) {
-    html += `<div class="actions"><span class="countdown" data-at="${esc(pendingAt)}">sleeping soon</span>
-       <button class="cancel" onclick="postSleep('cancel','${esc(m.name)}')">cancel</button></div>`;
+    html += `<div class="actions"><span class="countdown" data-at="${esc(pendingAt)}" data-action="${off ? "off" : "sleep"}">${off ? "powering off" : "sleeping"} soon</span>
+       <button class="cancel" onclick="postSleep('cancel','${name}')">cancel</button></div>`;
   } else if (allDown) {
+    // One packet does both: Wake-on-LAN wakes a sleeping box and powers on one
+    // that is off. The label says which this one most likely is.
+    const verb = off || !caps.sleep ? "power on" : "wake";
     const waking = (wakingUntil[m.name] ?? 0) > Date.now();
     if (m.wol) html += `<div class="actions">${waking
-      ? `<span class="countdown">waking… (can take a minute)</span>`
-      : `<button onclick="postWake('${esc(m.name)}')" title="send Wake-on-LAN magic packets">wake</button>`}</div>`;
-    else html += `<div class="actions">Wake manually (no Wake-on-LAN configured)</div>`;
-  } else {
-    html += `<div class="actions"><button onclick="postSleep('sleep','${esc(m.name)}')" title="suspends after a delay — time to power off input devices">sleep</button></div>`;
+      ? `<span class="countdown">${verb === "wake" ? "waking" : "powering on"}… (can take a minute)</span>`
+      : `<button onclick="postWake('${name}')" title="send Wake-on-LAN magic packets: wakes it from sleep, or powers it on from off">${verb}</button>`}</div>`;
+    else html += `<div class="actions">${caps.sleep ? "Wake" : "Power on"} manually (no Wake-on-LAN configured)</div>`;
+  } else if (caps.sleep || caps.off) {
+    const armed = (offArmed[m.name] ?? 0) > Date.now();
+    html += `<div class="actions">${caps.sleep
+      ? `<button onclick="postSleep('sleep','${name}')" title="suspends after a delay — time to power off input devices">sleep</button>` : ""}${caps.off
+      ? armed
+        ? `<button class="armed" onclick="postSleep('off','${name}')" title="shuts down after a delay; Wake-on-LAN powers it back on">power off?</button>`
+        : `<button onclick="armOff('${name}')" title="full shutdown after a delay; Wake-on-LAN powers it back on">power off</button>`
+      : ""}</div>`;
   }
   if (asleep) html = html.replace('class="card"', 'class="card asleep"');
   return html + "</div>";

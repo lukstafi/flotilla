@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Run as the desktop/fleet user. Installs only suspend authorization and optional Ethernet WoL.
+# Run as the desktop/fleet user. Installs only suspend/power-off authorization and optional Ethernet WoL.
 set -Eeuo pipefail
 if [[ ${1:-} == --help ]]; then
   echo 'Usage: bash setup-linux-power.sh [Ethernet-interface]'
-  echo 'No interface: configure remote suspend only (manual wake). Does not suspend or reboot.'
+  echo 'No interface: configure remote suspend and power off only (manual wake). Does not suspend or reboot.'
   exit 0
 fi
 [[ $# -le 1 && $(uname -s) == Linux && $EUID -ne 0 ]] || { echo 'Run as a normal Linux user, with at most one interface.' >&2; exit 2; }
@@ -16,8 +16,8 @@ if [[ -n $iface ]]; then
   command -v ethtool >/dev/null || { echo 'Install ethtool with your distribution package manager first.' >&2; exit 1; }
   command -v nmcli >/dev/null || { echo 'NetworkManager is required for persistent WoL.' >&2; exit 1; }
 fi
-printf 'Grant %s remote suspend (including when the desktop is logged in).\n' "$fleet_user"
-printf 'Blocking sleep inhibitors stay effective. No general sudo access is added.\n'
+printf 'Grant %s remote suspend and power off (including when the desktop is logged in).\n' "$fleet_user"
+printf 'Blocking sleep and shutdown inhibitors stay effective. No general sudo access is added.\n'
 if [[ -n $iface ]]; then printf 'Also enable persistent magic-packet wake on %s.\n' "$iface"; fi
 read -r -p 'Proceed? [y/N] ' reply
 [[ $reply == [yY] || $reply == [yY][eE][sS] ]] || exit 0
@@ -35,11 +35,13 @@ if [[ -n $iface ]]; then
   nmcli -g 802-3-ethernet.wake-on-lan connection show "$profile"
 fi
 cat > "$scratch/50-flotilla-suspend.rules" <<RULE
-// Flotilla: this account may suspend through logind, but may not ignore inhibitors.
+// Flotilla: this account may suspend and power off through logind, but may not ignore inhibitors.
 polkit.addRule(function(action, subject) {
     if (subject.user == "$fleet_user" &&
         (action.id == "org.freedesktop.login1.suspend" ||
-         action.id == "org.freedesktop.login1.suspend-multiple-sessions")) {
+         action.id == "org.freedesktop.login1.suspend-multiple-sessions" ||
+         action.id == "org.freedesktop.login1.power-off" ||
+         action.id == "org.freedesktop.login1.power-off-multiple-sessions")) {
         return polkit.Result.YES;
     }
 });
@@ -56,6 +58,7 @@ if [[ -n $iface ]]; then
   sudo ethtool -s "$iface" wol g
   sudo ethtool "$iface" | grep -E 'Supports Wake-on|Wake-on|Link detected'
 fi
-printf '\nSetup complete; no suspend was requested.\n'
-printf 'Power policy may take a moment to reload. From SSH, CanSuspend should now say yes:\n'
+printf '\nSetup complete; no suspend or power off was requested.\n'
+printf 'Power policy may take a moment to reload. From SSH, CanSuspend and CanPowerOff should now say yes:\n'
 busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanSuspend
+busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanPowerOff

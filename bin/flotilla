@@ -4,8 +4,10 @@
 //   flotilla --json           raw /api/fleet payload
 //   flotilla <machine>        one machine (table or --json)
 //   flotilla sleep <machine>  suspend the machine after the server's delay window
-//   flotilla cancel <machine> cancel a pending sleep
-//   flotilla wake <machine>   send Wake-on-LAN magic packets
+//   flotilla off <machine>    shut the machine down after the same delay window
+//   flotilla cancel <machine> cancel a pending sleep or power off
+//   flotilla wake <machine>   send Wake-on-LAN magic packets (flotilla on: the same,
+//                             named for a machine that is off rather than asleep)
 //
 // Server URL: $FLOTILLA_URL, else the config's server_url, else localhost:<port>.
 
@@ -56,10 +58,11 @@ print("sent")
   process.exit(1);
 }
 
-if (["sleep", "cancel", "wake"].includes(args[0])) {
+if (["sleep", "off", "cancel", "wake", "on"].includes(args[0])) {
   const machine = args[1];
   if (!machine) { console.error(`flotilla: ${args[0]} needs a machine name`); process.exit(2); }
-  const route = { sleep: "sleep", cancel: "sleep-cancel", wake: "wake" }[args[0]];
+  if (args[0] === "on") args[0] = "wake"; // one magic packet wakes from sleep and powers on from off
+  const route = { sleep: "sleep", off: "power-off", cancel: "sleep-cancel", wake: "wake" }[args[0]];
   let res;
   try {
     if (args[0] === "wake" && machine === serverHost) throw new Error("server host — relay");
@@ -67,7 +70,7 @@ if (["sleep", "cancel", "wake"].includes(args[0])) {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ machine }),
-      signal: args[0] === "sleep" ? undefined : AbortSignal.timeout(8000),
+      signal: args[0] === "sleep" || args[0] === "off" ? undefined : AbortSignal.timeout(8000),
     });
   } catch (err) {
     if (args[0] === "wake") { await wakeViaRelay(machine); process.exit(0); }
@@ -76,9 +79,9 @@ if (["sleep", "cancel", "wake"].includes(args[0])) {
   }
   const out = await res.json();
   if (!res.ok) { console.error(`flotilla: ${out.error ?? res.status}`); process.exit(1); }
-  console.log(out.sleep_at ? `${machine} sleep scheduled for ${out.sleep_at} (cancel with: flotilla cancel ${machine})`
+  console.log(out.sleep_at ? `${machine} ${out.action === "off" ? "power off" : "sleep"} scheduled for ${out.sleep_at} (cancel with: flotilla cancel ${machine})`
     : out.sent ? `${machine}: wake packets sent to ${out.sent.join(", ")} (allow up to a minute)`
-    : out.cancelled ? `${machine}: sleep cancelled` : `${machine}: no pending sleep`);
+    : out.cancelled ? `${machine}: cancelled` : `${machine}: nothing pending`);
   process.exit(0);
 }
 
@@ -157,7 +160,7 @@ for (const m of machines) {
   console.log(`${m.name.padEnd(11)} cpu ${pct(primary?.cpu_pct).padStart(4)}${avg5(primaryEp, "cpu_pct").padEnd(9)}  ${gpuStr.padEnd(24)} ${counts}`);
   const power = m.sleep_status ?? payload.sleep_status?.[m.name];
   if (power?.state === "failed" || power?.state === "unconfirmed")
-    console.log(`  ! sleep ${power.state}: ${power.error}`);
+    console.log(`  ! ${power.action === "off" ? "power off" : "sleep"} ${power.state}: ${power.error}`);
   for (const [id, ep] of eps) {
     if (!ep.ok) { console.log(`  ! ${id} (${ep.host}): ${ep.error}`); continue; }
     for (const [agent, list] of Object.entries(ep.data.sessions ?? {}))
