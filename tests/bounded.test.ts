@@ -3,17 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runBounded } from "../run";
-
-// SIGKILL is delivered at once but reaped a moment later.
-async function leftover(pattern: string): Promise<string> {
-  let left = "";
-  for (let i = 0; i < 20; i++) {
-    left = Bun.spawnSync(["pgrep", "-f", pattern]).stdout.toString().trim();
-    if (!left) break;
-    await Bun.sleep(50);
-  }
-  return left;
-}
+import { leftover, running, uniqueSleep } from "./leak";
 
 test("runBounded returns output, exit code and stdin round trip", async () => {
   const run = await runBounded(["sh", "-c", "cat; echo oops >&2; exit 5"], { stdin: Buffer.from("hi\n"), timeoutMs: 5000 });
@@ -21,18 +11,20 @@ test("runBounded returns output, exit code and stdin round trip", async () => {
 });
 
 test("runBounded's deadline ends the read even when a grandchild holds the pipes", async () => {
+  const sleep = uniqueSleep();
   const started = Date.now();
-  const run = await runBounded(["bash", "-c", "echo early; echo warn >&2; sleep 31.6 & sleep 31.6"], { timeoutMs: 300 });
+  const run = await runBounded(["bash", "-c", `echo early; echo warn >&2; ${sleep} & ${sleep}`], { timeoutMs: 300 });
   expect(Date.now() - started).toBeLessThan(2000);
   expect(run.timedOut).toBe(true);
   expect(run.code).toBeNull();
   expect(run.out).toBe("early\n"); // what was read before the deadline is kept
   expect(run.err).toBe("warn\n");
-  expect(await leftover("sleep 31.6")).toBe("");
+  expect(await leftover(sleep)).toBe("");
 });
 
 test("a stalled collector neither blocks later rounds nor a close, and leaves nothing behind", async () => {
   const dir = mkdtempSync(join(tmpdir(), "flotilla-bounded-test-"));
+  const closeSleep = uniqueSleep(), pollSleep = uniqueSleep();
   const reserve = Bun.serve({ port: 0, fetch: () => new Response("reserved") });
   const port = reserve.port; reserve.stop(true);
   // One desktop record vouching that the session in /w/idle has long been quiet.
@@ -50,8 +42,8 @@ test("a stalled collector neither blocks later rounds nor a close, and leaves no
   // backgrounds a grandchild that inherits the pipes, as pgrep or nvidia-smi would.
   writeFileSync(join(dir, "ssh"), `#!/bin/sh
 case "$*" in
-  *" sh -s -- "*) sleep 31.9 & sleep 31.9;;
-  *stall-test*) sleep 31.8 & sleep 31.8;;
+  *" sh -s -- "*) ${closeSleep} & ${closeSleep};;
+  *stall-test*) ${pollSleep} & ${pollSleep};;
   *) cat >/dev/null; printf '%s\\n' '{"os":"linux","is_wsl":false,"ncpu":1,"counts":{},"sessions":{"claude":[{"pid":4242,"cwd":"/w/idle","cmd":"claude"}]}}';;
 esac
 `);
@@ -82,11 +74,13 @@ esac
     expect(close.status).toBe(504);
     expect((await close.json()).error).toContain("timed out");
     expect(Date.now() - started).toBeLessThan(2000);
-    expect(await leftover("sleep 31.9")).toBe("");
+    expect(await leftover(closeSleep)).toBe("");
+    // Stop the server while a stalled poll is in flight, not in the gap between rounds.
+    await until(async () => running(pollSleep) !== "");
   } finally {
     proc.kill(); await proc.exited; await stderr;
     rmSync(dir, { recursive: true, force: true });
   }
   // A stalled poll in flight when the server stopped goes with it.
-  expect(await leftover("sleep 31.8")).toBe("");
+  expect(await leftover(pollSleep)).toBe("");
 }, 15_000);

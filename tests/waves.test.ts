@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   WaveReader, isTerminal, machineForBox, machineWaveView, parseBoard, parseCoordinator, parseExecutions, unplacedTasks,
 } from "../waves";
+import { leftover, uniqueSleep } from "./leak";
 
 const machines = [
   { name: "hub", endpoints: [{ local: true }] },
@@ -127,20 +128,14 @@ test("a failing registry keeps the last good reservations and says they are stal
 });
 
 test("the deadline bounds the registry read even when a descendant holds its pipes", async () => {
-  const { dir } = fixture(`sleep 31.7 & sleep 31.7`);
+  const sleep = uniqueSleep();
+  const { dir } = fixture(`${sleep} & ${sleep}`);
   const reader = new WaveReader({ state_dir: dir, fleet_worker: join(dir, "fw.sh"), timeout_ms: 300 }, "/home", machines);
   const started = Date.now();
   await reader.refresh();
   expect(Date.now() - started).toBeLessThan(2000);
   expect(reader.snapshot!.executions_error).toContain("timed out");
-  // SIGKILL is delivered at once but reaped a moment later.
-  let left = "";
-  for (let i = 0; i < 20; i++) {
-    left = Bun.spawnSync(["pgrep", "-f", "sleep 31.7"]).stdout.toString().trim();
-    if (!left) break;
-    await Bun.sleep(50);
-  }
-  expect(left).toBe("");
+  expect(await leftover(sleep)).toBe("");
 });
 
 test("a reused worktree resolves to the task written last, whatever board was touched last", async () => {
