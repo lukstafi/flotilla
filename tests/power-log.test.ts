@@ -43,6 +43,13 @@ test("a power click is logged before its request and again with the outcome", as
   expect(lines[1]).toContain("sleep rog  ok sleep_at");
 });
 
+test("an expired power-off confirmation sends nothing when clicked", async () => {
+  const { api, sent } = dashboard();
+  await api.postSleep("off", "rog");
+  expect(sent).toEqual([]);
+  expect(api.readPowerLog()).toEqual([]);
+});
+
 test("a click whose request never answers still shows in the log", () => {
   const { api } = dashboard();
   const at = "2026-10-07T09:10:00.000Z";

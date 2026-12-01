@@ -214,6 +214,9 @@ async function loggedPowerAction(action, path, machine) {
 }
 const POWER_PATHS = { sleep: "/api/sleep", off: "/api/power-off", cancel: "/api/sleep-cancel" };
 async function postSleep(action, machine) {
+  // The confirmation is checked when it is clicked, not only when it is drawn:
+  // a refresh that never came leaves an expired "power off?" on the page.
+  if (action === "off" && !((offArmed[machine] ?? 0) > Date.now())) { delete offArmed[machine]; refresh(); return; }
   delete offArmed[machine];
   try { await loggedPowerAction(action, POWER_PATHS[action], machine); }
   catch (error) { flash(`${action === "off" ? "power off" : action} request failed: ` + error.message); }

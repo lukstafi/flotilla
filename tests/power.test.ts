@@ -65,6 +65,12 @@ describe("power off", () => {
   test("macOS refuses power off rather than reaching for root", () => {
     expect(() => sleepCommand({ endpoint: { ...linux, local: true }, platform: "darwin" }, "off")).toThrow(/macOS/);
   });
+  test("a Mac's power off is refused at route choice, before any countdown", () => {
+    const mac = { name: "mac", endpoints: [{ id: "local", kind: "unix" as const, local: true }] };
+    expect(selectSleepRoute(mac, () => observed("darwin"), now).platform).toBe("darwin");
+    expect(() => selectSleepRoute(mac, () => observed("darwin"), now, 60_000, "off")).toThrow(/macOS/);
+    expect(selectSleepRoute(machine, e => e.id === "win" ? observed("windows") : undefined, now, 60_000, "off").platform).toBe("windows");
+  });
   test("sleep stays the default action", () => {
     expect(sleepCommand({ endpoint: linux, platform: "linux" }).stdin).toContain("suspend");
   });

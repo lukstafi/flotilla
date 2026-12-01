@@ -29,7 +29,7 @@ export interface SleepStatus {
 
 export function selectSleepRoute(
   machine: Machine, observation: (ep: Endpoint) => Observation | undefined,
-  now = Date.now(), maxAgeMs = 60_000,
+  now = Date.now(), maxAgeMs = 60_000, action: PowerAction = "sleep",
 ): SleepRoute {
   const routes: (SleepRoute & { stamp: number })[] = [];
   for (const ep of machine.endpoints) {
@@ -46,6 +46,11 @@ export function selectSleepRoute(
   routes.sort((a, b) => b.stamp - a.stamp);
   const route = routes.find(r => r.endpoint.local) ?? routes[0];
   if (!route) throw new Error("No recently reachable native OS sleep route; refresh the fleet and check SSH access.");
+  // Refused here, before a countdown is acknowledged, and not only when the
+  // command is built: a Mac not yet polled when the request came in has no
+  // darwin observation for the dashboard to hide the button by.
+  if (action === "off" && route.platform === "darwin")
+    throw new Error("Power off is not offered on macOS: it needs root, and a Mac does not power on from a network packet.");
   return route;
 }
 

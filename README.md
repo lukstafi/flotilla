@@ -110,7 +110,7 @@ checkout now holds; its log is wherever the plist's `StandardOutPath` points.
 | `sweep` | cross-machine sweep activity; `false` turns it off (see [Cross-machine sweep](#cross-machine-sweep)) |
 | `machines[]` | one entry per physical machine, each with one or more endpoints |
 | `machines[].wol` | MACs and LAN broadcast for Wake-on-LAN (see [Sleep, power off and wake](#sleep-power-off-and-wake)) |
-| `machines[].power` | which power buttons it gets: `sleep` (default on) and `off` (default on with `wol`) |
+| `machines[].power` | which power buttons it gets: `sleep` (default on) and `off` (default on; never without `wol`) |
 
 The machine carrying a `local` endpoint is the one running the server. Defaults
 name what the author runs (`dune`, `claude`, `codex`, `agy`); a config listing `cargo`
@@ -222,8 +222,13 @@ only:
 Both are refused while something else holds the box, as the hub reads it: a
 [Ludics] wake-lab lane or hold lock (see [Cross-machine sweep](#cross-machine-sweep)),
 or a measurement reservation in the fleet's execution registry (see
-[Issue waves](#issue-waves)). The refusal names the holder; there is no override
-from the dashboard — `wake-lab.sh --force` is where that decision belongs.
+[Issue waves](#issue-waves)). They are read when the request comes in and again
+right before the command goes out, and a source that is on but could not be read
+(`lsof` failing, the registry verb failing) refuses as well, since holders
+unknown is not no holders. The locks are read, never taken, so a holder arriving
+in the instant between that last read and the command is not seen. The refusal
+names the holder; there is no override from the dashboard — `wake-lab.sh
+--force` is where that decision belongs.
 
 The API's `sleep_status` map retains `preparing`, `pending`, `executing`, `requested`,
 `failed`, `unconfirmed`, or `cancelled` per machine, with the `action` (`sleep`

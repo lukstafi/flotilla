@@ -84,17 +84,22 @@ test("HTTP power off follows the machine's power caps and refuses a box a lab lo
   mkdirSync(join(dir, "state"), { recursive: true }); mkdirSync(lab);
   writeFileSync(join(dir, "state", "history.tsv"), "");
   writeFileSync(join(lab, "box.lock"), "ocannl sweep 20261201 (pid 1)\n");
-  writeFileSync(config, JSON.stringify({ port, poll_interval_s: 0.1, idle_after_s: 5, sleep_delay_s: 0.2, ssh_timeout_ms: 1000,
+  // Polls a second apart and a 0.3 s countdown: a power off requested right after
+  // a round fires before the next one, so only its own fresh read can see a lock.
+  writeFileSync(config, JSON.stringify({ port, poll_interval_s: 1, idle_after_s: 5, sleep_delay_s: 0.3, ssh_timeout_ms: 1000,
     waves: false,
     sweep: { state_dir: join(dir, "state"), run_lock: join(dir, "sweep.lock"), lab_lock_dir: lab,
       local_box_file: join(dir, "none"), lsof: join(dir, "lsof") },
     machines: [
       { name: "box", endpoints: [{ id: "linux", kind: "unix", host: "native-test" }],
         wol: { macs: ["00:11:22:33:44:55"], broadcast: "127.255.255.255" }, power: { sleep: false } },
-      { name: "nowol", endpoints: [{ id: "linux", kind: "unix", host: "native-test" }] },
+      { name: "nowol", endpoints: [{ id: "linux", kind: "unix", host: "native-test" }], power: { off: true } },
     ], watch: { counts: [], sessions: [] } }));
-  // The lab lock reads as held while the `held` flag file exists.
+  // The lab lock reads as held while the `held` flag file exists, and lsof
+  // itself fails while `broken` does.
+  const broken = join(dir, "broken");
   writeFileSync(join(dir, "lsof"), `#!/bin/sh
+[ -e "${broken}" ] && { echo 'lsof: mock failure' >&2; exit 2; }
 [ -e "${held}" ] && printf 'p1\\nn%s\\n' "$(cd "${lab}" && pwd -P)/box.lock"
 exit 1
 `);
@@ -131,10 +136,29 @@ esac
     const noSleep = await post("/api/sleep");
     expect(noSleep.status).toBe(409);
     expect((await noSleep.json()).error).toContain("power.sleep");
-    expect((await post("/api/power-off", "nowol")).status).toBe(409); // nothing would power it back on
+    // Nothing would power it back on, so `power.off: true` does not offer it.
+    expect((await post("/api/power-off", "nowol")).status).toBe(409);
     const locked = await post("/api/power-off");
     expect(locked.status).toBe(409);
     expect((await locked.json()).error).toContain("wake-lab lane lock held by ocannl sweep 20261201");
+    rmSync(held);
+    await until(async () => !(await snapshot()).machines[0].sweep?.locks?.length);
+    // Holders that cannot be read are not "no holders".
+    writeFileSync(broken, "");
+    await until(async () => !!(await snapshot()).sweep_status?.locks_error);
+    const unread = await post("/api/power-off");
+    expect(unread.status).toBe(409);
+    expect((await unread.json()).error).toContain("wake-lab locks unknown");
+    rmSync(broken);
+    await until(async () => !(await snapshot()).sweep_status?.locks_error);
+    // A lock taken during the countdown stops the command: it is read afresh just before.
+    const last = (await snapshot()).machines[0].endpoints.linux.fetched_at;
+    await until(async () => (await snapshot()).machines[0].endpoints.linux.fetched_at !== last);
+    expect((await post("/api/power-off")).status).toBe(200);
+    writeFileSync(held, "");
+    await until(async () => (await snapshot()).sleep_status.box?.state === "failed");
+    expect((await snapshot()).sleep_status.box.error).toContain("wake-lab lane lock held");
+    expect(existsSync(log)).toBe(false);
     rmSync(held);
     await until(async () => !(await snapshot()).machines[0].sweep?.locks?.length);
     const scheduled = await post("/api/power-off");
@@ -147,4 +171,4 @@ esac
     proc.kill(); await proc.exited; await stderr;
     rmSync(dir, { recursive: true, force: true });
   }
-}, 10_000);
+}, 30_000);

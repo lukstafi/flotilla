@@ -329,31 +329,54 @@ function appendPowerLog(body: any, from: string | undefined): string | null {
 // macOS does not show the button at all.
 function powerCaps(m: MachineConfig): { sleep: boolean; off: boolean } {
   const mac = m.endpoints.some((e) => (state.get(epKey(m.name, e.id))?.data as any)?.os === "darwin");
-  return { sleep: m.power?.sleep ?? true, off: (m.power?.off ?? !!m.wol) && !mac };
+  // `power.off: true` cannot override the missing way back: wol is required.
+  return { sleep: m.power?.sleep ?? true, off: !!m.wol && (m.power?.off ?? true) && !mac };
 }
 
 // What else is using the box, as the hub already reads it: wake-lab's lane and
 // hold locks (sweep.ts) and the fleet's measurement reservations (waves.ts).
 // Suspending or shutting down under either is what wake-lab.sh itself refuses
 // without --force; the dashboard has no --force, so the refusal names who.
+// A source that is on but could not be read is not clear: holders unknown
+// refuses too. The locks are read, never taken (sweep.ts says why), so a holder
+// arriving between the last read and the command is the one gap left; the
+// command's own fresh read (sleepController below) keeps it to that instant.
 function powerBlockers(m: MachineConfig): string[] {
-  const locks = machineSweepView(sweepReader?.snapshot ?? null, m.name)?.locks ?? [];
-  const measuring = (machineWaveView(waveReader?.snapshot ?? null, config.machines, m.name)?.executions ?? [])
+  const sweep = sweepReader?.snapshot, waves = waveReader?.snapshot;
+  const unknown = [
+    ...(sweepReader && !sweep?.fetched_at ? [`wake-lab locks unknown (${sweep?.error ?? "not read yet"})`] : []),
+    ...(sweep?.locks_error ? [`wake-lab locks unknown (${sweep.locks_error})`] : []),
+    ...(waveReader && !waves ? ["measurement reservations unknown (not read yet)"] : []),
+    ...(waves?.executions_error ? [`measurement reservations unknown (${waves.executions_error})`] : []),
+  ];
+  const locks = machineSweepView(sweep ?? null, m.name)?.locks ?? [];
+  const measuring = (machineWaveView(waves ?? null, config.machines, m.name)?.executions ?? [])
     .filter((x) => x.kind === "measurement");
   return [
+    ...unknown,
     ...locks.map((l) => `wake-lab ${l.kind} lock held${l.holder ? ` by ${l.holder}` : ""}`),
     ...measuring.map((x) => `measurement reservation ${x.request_id}${x.issue ? ` (${x.issue})` : ""}`),
   ];
 }
+function refuseIfBlocked(m: MachineConfig, action: PowerAction): void {
+  const blockers = powerBlockers(m);
+  if (blockers.length) throw new Error(`Refusing to ${actionName(action)} ${m.name}: ${blockers.join("; ")}`);
+}
 
 const sleepController = new SleepController(
   (m, action) => {
-    const blockers = powerBlockers(m as MachineConfig);
-    if (blockers.length) throw new Error(`Refusing to ${actionName(action)} ${m.name}: ${blockers.join("; ")}`);
+    refuseIfBlocked(m as MachineConfig, action);
     return selectSleepRoute(m, ep => state.get(epKey(m.name, ep.id)) as any,
-      Date.now(), Math.max(60_000, config.poll_interval_s * 3000));
+      Date.now(), Math.max(60_000, config.poll_interval_s * 3000), action);
   },
-  (route, action) => runCommand(sleepCommand(route, action)), SLEEP_DELAY_S * 1000,
+  async (route, action) => {
+    // Read the locks and reservations again right before the command, rather
+    // than trusting a poll up to an interval old.
+    await Promise.all([sweepReader?.refresh(), waveReader?.refresh()]);
+    const m = config.machines.find((x) => x.endpoints.includes(route.endpoint as EndpointConfig));
+    if (m) refuseIfBlocked(m, action);
+    return runCommand(sleepCommand(route, action));
+  }, SLEEP_DELAY_S * 1000,
 );
 
 type Scheduled = { sleep_at: string; action: PowerAction };
